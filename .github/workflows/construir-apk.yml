@@ -1,0 +1,854 @@
+name: Compilar Atomic Assistant (APK)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/construir-apk.yml'
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LLAMA_REF: master
+    steps:
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar plataforma, NDK y CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Escribir el proyecto
+        run: |
+          mkdir -p  app app/src/main app/src/main/assets app/src/main/cpp app/src/main/java/com/oscar/keller app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26 app/src/main/res/values
+          cat > settings.gradle.kts <<'KELLER_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "KellerAssistant"
+          include(":app")
+          KELLER_EOF
+          cat > build.gradle.kts <<'KELLER_EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          KELLER_EOF
+          cat > gradle.properties <<'KELLER_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          KELLER_EOF
+          cat > app/build.gradle.kts <<'KELLER_EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+
+          android {
+              namespace = "com.oscar.keller"
+              compileSdk = 35
+              ndkVersion = "27.0.12077973"
+              defaultConfig {
+                  applicationId = "com.oscar.keller"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 2
+                  versionName = "2.0"
+                  ndk { abiFilters += listOf("arm64-v8a") }
+                  externalNativeBuild { cmake {
+                      cppFlags += "-std=c++17"
+                      arguments += listOf("-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF")
+                  } }
+              }
+              externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          KELLER_EOF
+          cat > app/src/main/AndroidManifest.xml <<'KELLER_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+           <uses-permission android:name="android.permission.INTERNET"/>
+           <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+           <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+           <queries>
+            <intent><action android:name="android.speech.RecognitionService"/></intent>
+            <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+           </queries>
+           <application android:theme="@android:style/Theme.Material.NoActionBar" android:label="Atomic Assistant" android:icon="@mipmap/ic_launcher" android:largeHeap="true" android:usesCleartextTraffic="false">
+            <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|keyboard" android:windowSoftInputMode="adjustResize">
+             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+            </activity>
+            <service android:name=".EngineService" android:exported="false" android:foregroundServiceType="dataSync"/>
+           </application>
+          </manifest>
+          KELLER_EOF
+          cat > app/src/main/cpp/CMakeLists.txt <<'KELLER_EOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(keller_native)
+          include(FetchContent)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+          set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/CMakeLists.txt")
+              add_subdirectory(llama.cpp ${CMAKE_BINARY_DIR}/llama_build)
+          else()
+              FetchContent_Declare(llama GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git GIT_TAG master GIT_SHALLOW TRUE)
+              FetchContent_MakeAvailable(llama)
+          endif()
+          add_library(keller_native SHARED native-lib.cpp)
+          find_library(log-lib log)
+          target_link_libraries(keller_native PRIVATE llama ${log-lib} android)
+          KELLER_EOF
+          cat > app/src/main/cpp/native-lib.cpp <<'KELLER_EOF'
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <mutex>
+          #include <atomic>
+          #include <cstring>
+          #include "llama.h"
+
+          static llama_model* model = nullptr;
+          static llama_context* ctx = nullptr;
+          static std::mutex guard;
+          static std::atomic<bool> stopFlag{false};
+
+          // Estados: 0 ok, 1 bucle, 2 delirio, 3 prompt demasiado largo, 4 detenido, 5 error
+          static size_t utf8_complete(const std::string& s) {
+              size_t n = s.size();
+              if (!n) return 0;
+              size_t i = n; int back = 0;
+              while (i > 0 && back < 4) {
+                  unsigned char c = (unsigned char)s[i - 1];
+                  if ((c & 0xC0) == 0x80) { i--; back++; continue; }
+                  size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+                  return (n - (i - 1) < need) ? (i - 1) : n;
+              }
+              return n;
+          }
+
+          static bool is_loop(const std::string& o) {
+              size_t n = o.size();
+              if (n < 24) return false;
+              for (size_t L = 4; L <= 90 && L * 3 <= n; ++L) {
+                  if (o.compare(n - L, L, o, n - 2 * L, L) == 0 && o.compare(n - L, L, o, n - 3 * L, L) == 0) return true;
+              }
+              return false;
+          }
+
+          static bool is_delirium(const std::string& o) {
+              int cjk = 0;
+              for (unsigned char c : o) if (c >= 0xE3 && c <= 0xE9) cjk++;
+              return cjk >= 3;
+          }
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_oscar_keller_MainActivity_loadModel(JNIEnv* env, jobject, jstring path_) {
+              std::lock_guard<std::mutex> lock(guard);
+              if (ctx) { llama_free(ctx); ctx = nullptr; }
+              if (model) { llama_model_free(model); model = nullptr; }
+              const char* path = env->GetStringUTFChars(path_, nullptr);
+              llama_backend_init();
+              llama_model_params mp = llama_model_default_params();
+              mp.n_gpu_layers = 0;
+              model = llama_model_load_from_file(path, mp);
+              env->ReleaseStringUTFChars(path_, path);
+              if (!model) return JNI_FALSE;
+              llama_context_params cp = llama_context_default_params();
+              cp.n_ctx = 2048;
+              cp.n_batch = 2048;
+              cp.n_threads = 4;
+              cp.n_threads_batch = 4;
+              ctx = llama_init_from_model(model, cp);
+              if (!ctx) { llama_model_free(model); model = nullptr; return JNI_FALSE; }
+              return JNI_TRUE;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_oscar_keller_MainActivity_stopGenerate(JNIEnv*, jobject) { stopFlag = true; }
+
+          extern "C" JNIEXPORT jint JNICALL
+          Java_com_oscar_keller_MainActivity_generate(JNIEnv* env, jobject thiz, jstring prompt_, jint maxTokens, jfloat temp, jfloat repeat) {
+              std::lock_guard<std::mutex> lock(guard);
+              if (!ctx || !model) return 5;
+              stopFlag = false;
+              jclass cls = env->GetObjectClass(thiz);
+              jmethodID cb = env->GetMethodID(cls, "onNativeToken", "([B)V");
+
+              const char* prompt = env->GetStringUTFChars(prompt_, nullptr);
+              const llama_vocab* vocab = llama_model_get_vocab(model);
+              int n = -llama_tokenize(vocab, prompt, (int)strlen(prompt), nullptr, 0, true, true);
+              if (n <= 0) { env->ReleaseStringUTFChars(prompt_, prompt); return 5; }
+              std::vector<llama_token> toks(n);
+              llama_tokenize(vocab, prompt, (int)strlen(prompt), toks.data(), n, true, true);
+              env->ReleaseStringUTFChars(prompt_, prompt);
+
+              const int n_ctx = (int)llama_n_ctx(ctx);
+              if (n + 8 >= n_ctx) return 3;
+
+              llama_memory_clear(llama_get_memory(ctx), true);
+              llama_batch batch = llama_batch_init(n + 1, 0, 1);
+              for (int i = 0; i < n; ++i) {
+                  batch.token[i] = toks[i]; batch.pos[i] = i; batch.n_seq_id[i] = 1;
+                  batch.seq_id[i][0] = 0; batch.logits[i] = (i == n - 1);
+              }
+              batch.n_tokens = n;
+              if (llama_decode(ctx, batch) != 0) { llama_batch_free(batch); return 5; }
+
+              llama_sampler* sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+              llama_sampler_chain_add(sampler, llama_sampler_init_penalties(128, repeat, 0.1f, 0.1f));
+              llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+              llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9f, 1));
+              llama_sampler_chain_add(sampler, llama_sampler_init_temp(temp));
+              llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+              std::string out, pending;
+              int status = 0, pos = n;
+              int limit = maxTokens;
+              if (pos + limit >= n_ctx - 1) limit = n_ctx - 2 - pos;
+
+              for (int i = 0; i < limit; ++i) {
+                  if (stopFlag) { status = 4; break; }
+                  llama_token id = llama_sampler_sample(sampler, ctx, -1);
+                  if (llama_vocab_is_eog(vocab, id)) break;
+                  char piece[256];
+                  int len = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, true);
+                  if (len > 0) {
+                      out.append(piece, len);
+                      pending.append(piece, len);
+                      size_t ok = utf8_complete(pending);
+                      if (ok > 0) {
+                          jbyteArray arr = env->NewByteArray((jsize)ok);
+                          env->SetByteArrayRegion(arr, 0, (jsize)ok, (const jbyte*)pending.data());
+                          env->CallVoidMethod(thiz, cb, arr);
+                          env->DeleteLocalRef(arr);
+                          pending.erase(0, ok);
+                      }
+                      if (is_delirium(out)) { status = 2; break; }
+                      if (is_loop(out)) { status = 1; break; }
+                  }
+                  batch.n_tokens = 1; batch.token[0] = id; batch.pos[0] = pos++;
+                  batch.n_seq_id[0] = 1; batch.seq_id[0][0] = 0; batch.logits[0] = true;
+                  if (llama_decode(ctx, batch) != 0) { status = 5; break; }
+              }
+              llama_sampler_free(sampler);
+              llama_batch_free(batch);
+              return status;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_oscar_keller_MainActivity_unloadModel(JNIEnv*, jobject) {
+              stopFlag = true;
+              std::lock_guard<std::mutex> lock(guard);
+              if (ctx) { llama_free(ctx); ctx = nullptr; }
+              if (model) { llama_model_free(model); model = nullptr; }
+          }
+          KELLER_EOF
+          cat > app/src/main/java/com/oscar/keller/MainActivity.kt <<'KELLER_EOF'
+          package com.oscar.keller
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.InputStreamReader
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.security.MessageDigest
+          import java.util.Locale
+          import android.graphics.Paint
+          import android.graphics.pdf.PdfDocument
+          import android.content.ContentValues
+          import android.provider.MediaStore
+          import android.os.Environment
+          import java.util.concurrent.atomic.AtomicInteger
+
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+              private val modelName = "modelo.gguf"
+              private val modelFile get() = File(getExternalFilesDir(null), "models/$modelName")
+              private val wsDir get() = File(filesDir, "workspace").apply { mkdirs() }
+              private val prefs by lazy { getSharedPreferences("keller", MODE_PRIVATE) }
+
+              @Volatile private var loaded = false
+              @Volatile private var busy = false
+              @Volatile private var userStop = false
+              @Volatile private var sink: ((String) -> Unit)? = null
+
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private val ttsPending = AtomicInteger(0)
+              private var recognizer: SpeechRecognizer? = null
+
+              external fun loadModel(path: String): Boolean
+              external fun generate(prompt: String, maxTokens: Int, temp: Float, repeat: Float): Int
+              external fun stopGenerate()
+              external fun unloadModel()
+              fun onNativeToken(b: ByteArray) { sink?.invoke(String(b, Charsets.UTF_8)) }
+              companion object { init { System.loadLibrary("keller_native") } }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.domStorageEnabled = true
+                  web.settings.allowFileAccess = true
+                  web.webChromeClient = WebChromeClient()
+                  web.webViewClient = WebViewClient()
+                  web.addJavascriptInterface(Bridge(), "Keller")
+                  setContentView(web)
+                  web.loadUrl("file:///android_asset/index.html")
+                  val need = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (android.os.Build.VERSION.SDK_INT >= 33) need += Manifest.permission.POST_NOTIFICATIONS
+                  requestPermissions(need.toTypedArray(), 1)
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          val t = tts!!
+                          var r = t.setLanguage(Locale("es", "US"))
+                          if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) r = t.setLanguage(Locale("es", "ES"))
+                          ttsReady = true
+                          t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(id: String?) { ev("tts", JSONObject().put("state", "speaking")) }
+                              override fun onDone(id: String?) { if (ttsPending.decrementAndGet() <= 0) { ttsPending.set(0); ev("tts", JSONObject().put("state", "idle")) } }
+                              @Deprecated("x") override fun onError(id: String?) { if (ttsPending.decrementAndGet() <= 0) { ttsPending.set(0); ev("tts", JSONObject().put("state", "idle")) } }
+                          })
+                      }
+                  }
+              }
+
+              // ---------- utilidades ----------
+              private fun ev(name: String, data: JSONObject) {
+                  runOnUiThread { web.evaluateJavascript("K.on(${JSONObject.quote(name)},$data)", null) }
+              }
+
+              private fun speakNow(text: String) {
+                  val t = text.trim()
+                  if (!ttsReady || t.isEmpty()) return
+                  ttsPending.incrementAndGet()
+                  tts?.speak(t, TextToSpeech.QUEUE_ADD, null, "u" + System.nanoTime())
+              }
+
+              private fun stopSpeak() { tts?.stop(); ttsPending.set(0); ev("tts", JSONObject().put("state", "idle")) }
+
+              private inner class Speaker(private val on: Boolean) {
+                  private val buf = StringBuilder()
+                  fun feed(t: String) {
+                      if (!on) return
+                      buf.append(t)
+                      while (true) {
+                          val m = Regex("[.!?…\\n]").find(buf) ?: break
+                          val end = m.range.last + 1
+                          if (end < 12 && buf.length < 40) break
+                          speakNow(buf.substring(0, end)); buf.delete(0, end)
+                      }
+                  }
+                  fun flush() { if (on && buf.isNotBlank()) speakNow(buf.toString()); buf.setLength(0) }
+                  fun reset() { buf.setLength(0); if (on) stopSpeak() }
+              }
+
+              private fun chatml(msgs: JSONArray): String {
+                  val budget = 3200
+                  val parts = ArrayList<Pair<String, String>>()
+                  for (i in 0 until msgs.length()) { val o = msgs.getJSONObject(i); parts.add(o.getString("role") to o.getString("content")) }
+                  val sys = parts.firstOrNull { it.first == "system" }
+                  val rest = parts.filter { it.first != "system" }
+                  var used = sys?.second?.length ?: 0
+                  val keep = ArrayList<Pair<String, String>>()
+                  for (p in rest.reversed()) { if (used + p.second.length > budget && keep.isNotEmpty()) break; used += p.second.length; keep.add(0, p) }
+                  val sb = StringBuilder()
+                  if (sys != null) sb.append("<|im_start|>system\n").append(sys.second).append("<|im_end|>\n")
+                  for (p in keep) sb.append("<|im_start|>").append(p.first).append("\n").append(p.second).append("<|im_end|>\n")
+                  sb.append("<|im_start|>assistant\n")
+                  return sb.toString()
+              }
+
+              // ---------- generación local con castigo ----------
+              private fun localGen(id: Int, r: JSONObject, sp: Speaker): String? {
+                  val prompt = chatml(r.getJSONArray("messages"))
+                  val max = if (r.optBoolean("long")) 700 else 200
+                  val strict = r.optInt("strict").coerceIn(0, 4)
+                  var temp = (0.6f - 0.08f * strict).coerceAtLeast(0.2f); var rep = 1.15f + 0.05f * strict; var attempt = 0
+                  val roleplay = Regex("(?<!\\*)\\*[^*\\n]{2,60}\\*(?!\\*)")
+                  while (attempt <= 2) {
+                      val sb = StringBuilder()
+                      sp.reset()
+                      sink = { t -> sb.append(t); ev("token", JSONObject().put("id", id).put("t", t)); sp.feed(t) }
+                      val st = generate(prompt, max, temp, rep)
+                      sink = null
+                      var why: String? = null
+                      if (st == 0 && roleplay.containsMatchIn(sb)) why = "roleplay"
+                      else if (st == 1) why = "bucle" else if (st == 2) why = "delirio"
+                      if (st == 3 || st == 5) { sp.reset(); ev("done", JSONObject().put("id", id).put("status", "error").put("text", "No se pudo generar la respuesta.")); return null }
+                      if (why == null) { sp.flush(); return sb.toString() }
+                      ev("punish", JSONObject().put("id", id).put("why", why).put("attempt", attempt + 1))
+                      attempt++; rep += 0.2f; temp = (temp - 0.15f).coerceAtLeast(0.2f)
+                  }
+                  sp.reset()
+                  return ""
+              }
+
+              // ---------- remoto (OpenRouter) ----------
+              private fun remote(id: Int, url: String, key: String?, model: String, msgs: JSONArray, max: Int, sp: Speaker, orHeaders: Boolean): String? {
+                  try {
+                      val c = URL(url).openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"; c.connectTimeout = 15000; c.readTimeout = 60000; c.doOutput = true
+                      c.setRequestProperty("Content-Type", "application/json")
+                      if (!key.isNullOrBlank()) c.setRequestProperty("Authorization", "Bearer $key")
+                      if (orHeaders) { c.setRequestProperty("HTTP-Referer", "https://keller.local"); c.setRequestProperty("X-Title", "Keller Assistant") }
+                      val body = JSONObject().put("model", model).put("messages", msgs).put("stream", true).put("max_tokens", max)
+                      c.outputStream.use { it.write(body.toString().toByteArray()) }
+                      if (c.responseCode != 200) return null
+                      val sb = StringBuilder()
+                      BufferedReader(InputStreamReader(c.inputStream)).use { br ->
+                          while (true) {
+                              if (userStop) break
+                              val line = br.readLine() ?: break
+                              if (!line.startsWith("data:")) continue
+                              val p = line.removePrefix("data:").trim()
+                              if (p == "[DONE]") break
+                              val t = try { JSONObject(p).getJSONArray("choices").getJSONObject(0).optJSONObject("delta")?.optString("content", "") ?: "" } catch (e: Exception) { "" }
+                              if (t.isNotEmpty()) { sb.append(t); ev("token", JSONObject().put("id", id).put("t", t)); sp.feed(t) }
+                          }
+                      }
+                      sp.flush()
+                      return if (sb.isNotEmpty()) sb.toString() else null
+                  } catch (e: Exception) { return null }
+              }
+
+              private fun runAsk(json: String) {
+                  val r = JSONObject(json); val id = r.getInt("id")
+                  if (busy) { ev("done", JSONObject().put("id", id).put("status", "busy")); return }
+                  busy = true; userStop = false
+                  val sp = Speaker(r.optBoolean("voice"))
+                  try {
+                      val msgs = r.getJSONArray("messages")
+                      val max = if (r.optBoolean("long")) 700 else 200
+                      var text: String? = null
+                      val src = if (prefs.getBoolean("private", false)) "local" else r.optString("source")
+                      when (src) {
+                          "openrouter" -> {
+                              val k = r.optString("orKey")
+                              if (k.isNotBlank()) text = remote(id, "https://openrouter.ai/api/v1/chat/completions", k, r.optString("orModel"), msgs, max, sp, true)
+                          }
+                      }
+                      if (text == null && src != "local") ev("note", JSONObject().put("t", "Fuente remota no disponible; se usa el modelo local."))
+                      if (text == null) {
+                          if (!loaded) { ev("done", JSONObject().put("id", id).put("status", "error").put("text", "El motor local está apagado. Enciéndelo en Ajustes.")); return }
+                          text = localGen(id, r, sp)
+                      }
+                      if (text != null) ev("done", JSONObject().put("id", id).put("status", if (text.isEmpty()) "unstable" else "ok").put("text", if (text.isEmpty()) "No pude dar una respuesta estable. Intenta reformular." else text))
+                  } finally { busy = false }
+              }
+
+              // ---------- reconocimiento de voz nativo ----------
+              private fun startListening() {
+                  runOnUiThread {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { ev("stt", JSONObject().put("error", 9)); return@runOnUiThread }
+                      if (!SpeechRecognizer.isRecognitionAvailable(this)) { ev("stt", JSONObject().put("error", -1)); return@runOnUiThread }
+                      recognizer?.destroy()
+                      recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { sr ->
+                          sr.setRecognitionListener(object : RecognitionListener {
+                              override fun onReadyForSpeech(p: Bundle?) { ev("stt", JSONObject().put("state", "listening")) }
+                              override fun onBeginningOfSpeech() {}
+                              override fun onRmsChanged(v: Float) { ev("level", JSONObject().put("v", v)) }
+                              override fun onBufferReceived(b: ByteArray?) {}
+                              override fun onEndOfSpeech() {}
+                              override fun onError(e: Int) { ev("stt", JSONObject().put("error", e)) }
+                              override fun onResults(b: Bundle?) { ev("stt", JSONObject().put("final", b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")) }
+                              override fun onPartialResults(b: Bundle?) { ev("stt", JSONObject().put("partial", b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")) }
+                              override fun onEvent(t: Int, b: Bundle?) {}
+                          })
+                          val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-US")
+                          i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                          i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                          sr.startListening(i)
+                      }
+                  }
+              }
+
+              // ---------- puente JS ----------
+              private val PIN_HASH = "0bece33e23928349bd5e640c00c23c8323422bd619ef603aff505bb4823df89c"
+              private fun sha(s: String) = MessageDigest.getInstance("SHA-256").digest(("keller:" + s).toByteArray()).joinToString("") { "%02x".format(it) }
+              @Volatile private var fails = 0
+              @Volatile private var lockUntil = 0L
+              private fun safeName(n: String) = n.matches(Regex("[A-Za-z0-9._-]{1,60}")) && !n.startsWith(".")
+
+              inner class Bridge {
+                  @JavascriptInterface fun getState(): String = prefs.getString("state", "") ?: ""
+                  @JavascriptInterface fun saveState(s: String) { prefs.edit().putString("state", s).apply() }
+                  @JavascriptInterface fun info(): String {
+                      val f = modelFile
+                      return JSONObject().put("exists", f.exists()).put("mb", if (f.exists()) f.length() / 1048576 else 0).put("loaded", loaded).toString()
+                  }
+                  @JavascriptInterface fun pickModel() {
+                      runOnUiThread {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+                          startActivityForResult(i, 77)
+                      }
+                  }
+                  @JavascriptInterface fun deleteModel() {
+                      Thread { stopGenerate(); unloadModel(); loaded = false; modelFile.delete(); ev("engine", JSONObject().put("on", false)); ev("dl", JSONObject().put("deleted", true)) }.start()
+                  }
+                  @JavascriptInterface fun engineOn() {
+                      Thread {
+                          if (!modelFile.exists()) { ev("engine", JSONObject().put("on", false).put("msg", "Primero elige un modelo .gguf en Ajustes.")); return@Thread }
+                          ev("engine", JSONObject().put("loading", true))
+                          val ok = loadModel(modelFile.absolutePath)
+                          loaded = ok
+                          if (ok) startForegroundService(Intent(this@MainActivity, EngineService::class.java))
+                          ev("engine", JSONObject().put("on", ok).put("msg", if (ok) "Motor encendido" else "No se pudo cargar el modelo."))
+                      }.start()
+                  }
+                  @JavascriptInterface fun engineOff() {
+                      Thread { stopGenerate(); unloadModel(); loaded = false; stopService(Intent(this@MainActivity, EngineService::class.java)); ev("engine", JSONObject().put("on", false).put("msg", "Motor apagado")) }.start()
+                  }
+                  @JavascriptInterface fun ask(json: String) { Thread { runAsk(json) }.start() }
+                  @JavascriptInterface fun stopGen() { userStop = true; stopGenerate() }
+                  @JavascriptInterface fun clearCache() {
+                      Thread {
+                          cacheDir.deleteRecursively(); cacheDir.mkdirs()
+                          runOnUiThread { web.clearCache(true) }
+                          ev("cache", JSONObject().put("ok", true))
+                      }.start()
+                  }
+                  @JavascriptInterface fun listen() { startListening() }
+                  @JavascriptInterface fun stopListen() { runOnUiThread { recognizer?.cancel() } }
+                  @JavascriptInterface fun speak(t: String) { speakNow(t) }
+                  @JavascriptInterface fun stopSpeakNow() { stopSpeak() }
+
+                  @JavascriptInterface fun isPrivate(): Boolean = prefs.getBoolean("private", false)
+                  @JavascriptInterface fun setPrivate(b: Boolean) { prefs.edit().putBoolean("private", b).apply() }
+                  @JavascriptInterface fun pin(p: String): String {
+                      if (System.currentTimeMillis() < lockUntil) return "LOCK"
+                      val ok = sha(p.filter { it.isDigit() }) == (prefs.getString("pin", null) ?: PIN_HASH)
+                      if (ok) { fails = 0; return "OK" }
+                      if (++fails >= 5) { fails = 0; lockUntil = System.currentTimeMillis() + 60000; return "LOCK" }
+                      return "NO"
+                  }
+                  @JavascriptInterface fun changePin(old: String, new: String): String {
+                      val n = new.filter { it.isDigit() }
+                      if (n.length < 4) return "El código nuevo debe tener al menos 4 dígitos."
+                      if (pin(old) != "OK") return "Código actual incorrecto."
+                      prefs.edit().putString("pin", sha(n)).apply(); return "Código cambiado."
+                  }
+                  @JavascriptInterface fun makePdf(n: String, text: String): String {
+                      val name = if (n.endsWith(".pdf")) n else "$n.pdf"
+                      if (!safeName(name)) return "ERROR: nombre no válido"
+                      val doc = PdfDocument(); val paint = Paint().apply { textSize = 12f }
+                      val pw = 595; val ph = 842; val m = 40f; val maxW = pw - 2 * m
+                      var no = 1; var page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, no).create()); var y = m + 12
+                      fun next() { doc.finishPage(page); no++; page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, no).create()); y = m + 12 }
+                      for (para in text.take(20000).split("\n")) {
+                          var line = ""
+                          for (w in para.split(" ")) {
+                              val t = if (line.isEmpty()) w else "$line $w"
+                              if (paint.measureText(t) > maxW && line.isNotEmpty()) { if (y > ph - m) next(); page.canvas.drawText(line, m, y, paint); y += 16; line = w } else line = t
+                          }
+                          if (y > ph - m) next(); page.canvas.drawText(line, m, y, paint); y += 16
+                      }
+                      doc.finishPage(page)
+                      FileOutputStream(File(wsDir, name)).use { doc.writeTo(it) }; doc.close()
+                      return "OK"
+                  }
+                  @JavascriptInterface fun wsExport(n: String): String {
+                      if (!safeName(n) || !File(wsDir, n).isFile) return "ERROR"
+                      return try {
+                          if (android.os.Build.VERSION.SDK_INT >= 29) {
+                              val v = ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, n); put(MediaStore.Downloads.MIME_TYPE, if (n.endsWith(".pdf")) "application/pdf" else "text/plain") }
+                              val u = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)!!
+                              contentResolver.openOutputStream(u)!!.use { File(wsDir, n).inputStream().copyTo(it) }
+                              "OK: guardado en Descargas"
+                          } else {
+                              val d = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)!!; d.mkdirs()
+                              File(wsDir, n).copyTo(File(d, n), true); "OK: " + d.path
+                          }
+                      } catch (e: Exception) { "ERROR" }
+                  }
+                  @JavascriptInterface fun wsList(): String = JSONArray((wsDir.list() ?: emptyArray()).sorted()).toString()
+                  @JavascriptInterface fun wsRead(n: String): String = if (safeName(n) && File(wsDir, n).isFile) File(wsDir, n).readText().take(4000) else "ERROR: archivo no válido"
+                  @JavascriptInterface fun wsWrite(n: String, c: String): String = if (safeName(n)) { File(wsDir, n).writeText(c.take(20000)); "OK" } else "ERROR: nombre no válido"
+                  @JavascriptInterface fun wsDelete(n: String): String = if (safeName(n) && File(wsDir, n).delete()) "OK" else "ERROR"
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req != 77 || res != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  Thread {
+                      try {
+                          val f = modelFile; f.parentFile?.mkdirs()
+                          val tmp = File(f.path + ".part")
+                          val total = contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+                          var got = 0L; var last = -1
+                          contentResolver.openInputStream(uri)!!.use { inp -> FileOutputStream(tmp).use { out ->
+                              val buf = ByteArray(1 shl 16)
+                              while (true) {
+                                  val n = inp.read(buf); if (n < 0) break
+                                  out.write(buf, 0, n); got += n
+                                  if (total > 0) { val p = (got * 100 / total).toInt(); if (p != last) { last = p; ev("dl", JSONObject().put("pct", p)) } }
+                              }
+                          } }
+                          if (f.exists()) f.delete()
+                          tmp.renameTo(f)
+                          ev("dl", JSONObject().put("pct", 100).put("done", true))
+                      } catch (e: Exception) {
+                          File(modelFile.path + ".part").delete()
+                          ev("dl", JSONObject().put("error", e.message ?: "no se pudo copiar el modelo"))
+                      }
+                  }.start()
+              }
+
+              override fun onDestroy() {
+                  recognizer?.destroy(); tts?.shutdown()
+                  if (loaded) { stopGenerate(); unloadModel() }
+                  super.onDestroy()
+              }
+          }
+          KELLER_EOF
+          cat > app/src/main/java/com/oscar/keller/EngineService.kt <<'KELLER_EOF'
+          package com.oscar.keller
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+
+          class EngineService : Service() {
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(NotificationChannel("engine", "Motor local", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "engine")
+                      .setContentTitle("Keller Assistant")
+                      .setContentText("Motor local activo en segundo plano")
+                      .setSmallIcon(android.R.drawable.stat_notify_more)
+                      .setOngoing(true).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                  else startForeground(1, n)
+                  return START_STICKY
+              }
+              override fun onBind(i: Intent?): IBinder? = null
+          }
+          KELLER_EOF
+          cat > app/src/main/assets/index.html <<'KELLER_EOF'
+          <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111f"><title>Atomic Assistant</title>
+          <style>
+          :root{color-scheme:dark;--bg:#07111f;--line:#27415d;--blue:#37a8ff;--gold:#d5a84e;--txt:#eef5ff;--mut:#9cb0c8}
+          *{box-sizing:border-box}html,body{height:100%;margin:0}body{background:radial-gradient(ellipse at top,#142d49,var(--bg) 60%);color:var(--txt);font:15px system-ui;display:flex;flex-direction:column}
+          header{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:18px;letter-spacing:2px}h1 span{color:var(--gold)}small,.mut{color:var(--mut)}#st{color:#77e0ae;font-size:12px}
+          nav{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;padding:8px}nav button{padding:10px 2px;font-size:13px}
+          button,select,input,textarea{background:#14263b;border:1px solid var(--line);border-radius:12px;color:var(--txt);padding:11px;font:inherit}button:active{border-color:var(--blue)}
+          .on{border-color:var(--gold)!important;box-shadow:0 0 10px #d5a84e44}.danger{background:#5a2632;border-color:#9b4b5a}.gold{border-color:var(--gold)}
+          main{flex:1;overflow:auto;padding:0 10px 10px}.view{display:none}.view.show{display:block}
+          .panel{background:#0e1b2b;border:1px solid var(--line);border-radius:14px;padding:12px;margin:10px 0}.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.row>*{flex:1;min-width:30%}
+          .chat{height:48vh;overflow:auto;background:#081321;border-radius:12px;padding:8px}.msg{padding:9px;margin:7px 0;border-radius:10px;white-space:pre-wrap}.u{background:#17456b}.a{background:#192b40}.t{background:#2a2240;color:#cbb8ff;font-size:12px}
+          textarea{width:100%;min-height:60px}input,select{width:100%}label{display:block;margin:8px 0 3px;color:var(--mut);font-size:12px}
+          #orb{display:block;margin:6px auto;width:min(78vw,320px);height:min(78vw,320px)}#live{text-align:center;min-height:44px}
+          .item{display:flex;gap:8px;align-items:center;padding:7px;border-bottom:1px solid var(--line)}.item span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.item button{flex:0;padding:6px 10px}
+          progress{width:100%}
+          </style></head><body>
+          <header><div><h1>ATOMIC <span>ASSISTANT</span></h1><small>Oscar Pellegrino</small></div><div><button id="pv" onclick="togglePriv()" style="padding:6px 10px">🔓 Abierto</button> <span id="st">Motor apagado</span></div></header>
+          <nav><button id="n-live" onclick="tab('live')">🎙️ Live</button><button id="n-txt" onclick="tab('txt')">💬 Escrito</button><button id="n-ag" onclick="tab('ag')">🤖 Agente</button><button id="n-set" onclick="tab('set')">⚙️ Ajustes</button><button id="n-dev" onclick="tab('dev')">🛡️ Costado</button></nav>
+          <main>
+          <section id="v-live" class="view"><canvas id="orb" width="320" height="320"></canvas><div id="live" class="mut">Pulsa el botón para hablar</div>
+          <div class="row"><button id="liveBtn" class="gold" onclick="liveToggle()">Iniciar conversación</button><button onclick="stopAll()">Detener</button></div></section>
+
+          <section id="v-txt" class="view"><div class="panel"><div class="row"><button onclick="engOn()">▶ Encender motor</button><button onclick="Keller.engineOff()">■ Apagar motor</button></div>
+          <div class="row"><button class="danger" onclick="Keller.clearCache()">Borrar caché</button><button id="vb" onclick="toggleVoice()">🔊 Voz</button></div>
+          <div class="row"><select id="chatSel" onchange="openChat(+this.value)"></select><button class="danger" onclick="if(confirm('¿Borrar este chat?'))delChat(S.cur)">Borrar este chat</button></div>
+          <div id="chat-txt" class="chat"></div><textarea id="in-txt" placeholder="Escribe tu mensaje..."></textarea>
+          <div class="row"><button class="gold" onclick="sendText('txt')">Enviar</button><button onclick="stopAll()">Detener</button><button onclick="speakLast()">🔊 Leer</button><button onclick="newChat()">Nuevo chat</button><button class="danger" onclick="quickPunish()">⚡ Castigo</button></div></div></section>
+
+          <section id="v-ag" class="view"><div class="panel"><small>Herramientas: hora, calcular, listar, leer, escribir, memorizar. Trabajan sobre una carpeta propia y separada.</small><div id="chat-ag" class="chat"></div><textarea id="in-ag" placeholder="Pide una tarea..."></textarea>
+          <div class="row"><button class="gold" onclick="sendText('ag')">Ejecutar</button><button onclick="stopAll()">Detener</button></div></div></section>
+
+          <section id="v-set" class="view">
+          <div class="panel"><b>Motor local</b><p class="mut" id="minfo">llama.cpp vanilla · ningún modelo cargado</p><progress id="pg" value="0" max="100" hidden></progress>
+          <div class="row"><button class="gold" onclick="Keller.pickModel()">Elegir modelo (.gguf)</button><button class="danger" onclick="if(confirm('¿Borrar el modelo?'))Keller.deleteModel()">Borrar modelo</button></div>
+          <div class="row"><button onclick="engOn()">Encender motor</button><button onclick="Keller.engineOff()">Apagar motor</button><button class="danger" onclick="Keller.clearCache()">Borrar caché</button></div></div>
+
+          <div class="panel"><b>Fuente de respuestas</b><select id="src" onchange="setv('source',this.value)"><option value="local">Local (GGUF)</option><option value="openrouter">OpenRouter</option></select>
+          <label>Clave OpenRouter</label><input id="orKey" type="password" placeholder="sk-or-..." onchange="setv('orKey',this.value)"><label>Modelo OpenRouter</label><input id="orModel" onchange="setv('orModel',this.value)">
+          <label>Voz en modo escrito</label><select id="voiceTxt" onchange="setv('voiceTxt',this.value==='1')"><option value="0">Solo texto</option><option value="1">Texto y voz a la vez</option></select>
+          <p class="mut" style="font-size:12px">El botón 🔒 Privado bloquea OpenRouter y deja todo en el modelo local. La clave se guarda solo en esta app.</p></div>
+
+          <div class="panel"><b>Chats (máx. 10)</b><div id="chatList"></div><div class="row"><button onclick="newChat()">Nuevo</button><button class="danger" onclick="if(confirm('¿Borrar todos los chats?'))delChats()">Borrar todos</button></div></div>
+          <div class="panel"><b>Memoria (máx. 15)</b><div id="memList"></div><div class="row"><input id="memIn" placeholder="Algo que debe recordar"><button onclick="addMem(memIn.value);memIn.value=''">Añadir</button></div></div>
+          <div class="panel"><b>Carpeta de trabajo</b><div id="wsList"></div><button onclick="renderWs()">Actualizar</button></div>
+          </section><section id="v-dev" class="view">
+          <div class="panel"><b>Verificación del desarrollador</b><input id="pin" type="password" inputmode="numeric" placeholder="Código"><div class="row"><button class="gold" onclick="verify()">Verificar</button><button onclick="dev=false;devUi()">Cerrar verificación</button></div>
+          <div id="devOk" hidden><div class="row"><button onclick="forgetLast();alert('Última respuesta olvidada')">Olvidar última respuesta</button><button class="danger" onclick="if(confirm('¿Olvidar este chat?')){chat().msgs=[];save();renderChat('txt')}">Olvidar este chat</button></div>
+          <div class="row"><button class="danger" onclick="if(confirm('¿Borrar chats, memoria y reglas?')){S.chats=[];S.cur=null;S.mem=[];S.rules=[];S.strikes=0;save();renderChat('txt');renderSet()}">Olvidar todo</button><button class="danger" onclick="shelve()">Poner modelo al costado</button><button onclick="S.cfg.shelved=false;save();alert('Modelo reactivado')">Reactivar modelo</button></div>
+          <label>Cambiar código</label><input id="pOld" type="password" inputmode="numeric" placeholder="Código actual"><input id="pNew" type="password" inputmode="numeric" placeholder="Código nuevo (4+ dígitos)"><button onclick="alert(Keller.changePin(pOld.value,pNew.value));pOld.value=pNew.value=''">Cambiar</button></div></div>
+          <div class="panel"><b>Castigo</b><input id="why" placeholder="Qué hizo mal (se convierte en regla permanente)"><div class="row"><button class="danger" onclick="punishLast()">Castigar última respuesta</button></div><small id="strk"></small><div id="ruleList"></div></div></section>
+          </main>
+          <script>
+          const $=id=>document.getElementById(id);
+          let S={chats:[],cur:null,mem:[],rules:[],strikes:0,cfg:{source:'local',orKey:'',orModel:'meta-llama/llama-3.3-70b-instruct:free',pollOn:false,poll:['','','',''],voiceTxt:true}};
+          try{const r=Keller.getState();if(r)S=Object.assign(S,JSON.parse(r));S.cfg=Object.assign({source:'local',orKey:'',orModel:'meta-llama/llama-3.3-70b-instruct:free',pollOn:false,poll:['','','',''],voiceTxt:true},S.cfg)}catch(e){}
+          S.rules=S.rules||[];S.strikes=S.strikes||0;const save=()=>{try{Keller.saveState(JSON.stringify(S))}catch(e){}};
+          function setv(k,v){S.cfg[k]=v;save()}
+          let dev=false,curTab='txt',engineOn=false,liveOn=false,ttsBusy=false,genBusy=false,orbState='idle',level=0,curId=0,pend={},lastAns='';
+          function tab(t){curTab=t;['live','txt','ag','set','dev'].forEach(x=>{$('v-'+x).classList.toggle('show',x===t);$('n-'+x).classList.toggle('on',x===t)});if(t!=='live'&&liveOn)liveStop();if(t==='set')renderSet();if(t==='dev')devUi();if(t==='txt'||t==='ag')renderChat(t)}
+          // ---------- chats / memoria ----------
+          function chat(){let c=S.chats.find(x=>x.id===S.cur);if(!c){c=newChat(true)}return c}
+          function newChat(q){if(S.chats.length>=10)S.chats.shift();const c={id:Date.now(),title:'Chat nuevo',msgs:[]};S.chats.push(c);S.cur=c.id;save();if(!q){renderChat('txt');renderSet()}return c}
+          function delChats(){S.chats=[];S.cur=null;save();renderChat('txt');renderSet()}
+          function addMem(t){t=(t||'').trim();if(!t)return false;if(S.mem.length>=15){return false}S.mem.push(t.slice(0,200));save();renderSet();return true}
+          function renderSet(){$('src').value=S.cfg.source;$('orKey').value=S.cfg.orKey;$('orModel').value=S.cfg.orModel;$('voiceTxt').value=S.cfg.voiceTxt?'1':'0';
+          $('chatList').innerHTML=S.chats.map(c=>`<div class="item"><span>${esc(c.title)}</span><button onclick="openChat(${c.id})">Abrir</button><button class="danger" onclick="delChat(${c.id})">✕</button></div>`).join('')||'<small>Sin chats</small>';
+          $('memList').innerHTML=S.mem.map((m,i)=>`<div class="item"><span>${esc(m)}</span><button class="danger" onclick="S.mem.splice(${i},1);save();renderSet()">✕</button></div>`).join('')||'<small>Sin memorias ('+S.mem.length+'/15)</small>';renderWs();info()}
+          function openChat(id){S.cur=id;save();tab('txt')}function delChat(id){S.chats=S.chats.filter(c=>c.id!==id);if(S.cur===id)S.cur=null;save();renderSet();if(curTab==='txt')renderChat('txt')}
+          function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+          function renderWs(){try{const l=JSON.parse(Keller.wsList());$('wsList').innerHTML=l.map(n=>`<div class="item"><span>${esc(n)}</span><button onclick="alert(Keller.wsExport('${n}'))">⬇</button><button class="danger" onclick="if(confirm('¿Borrar ${n}?')){Keller.wsDelete('${n}');renderWs()}">✕</button></div>`).join('')||'<small>Carpeta vacía</small>'}catch(e){}}
+          function info(){try{const i=JSON.parse(Keller.info());engineOn=i.loaded;$('minfo').textContent='llama.cpp vanilla · '+(i.exists?'modelo guardado ('+i.mb+' MB)':'sin modelo: elige un .gguf');stat()}catch(e){}}
+          function stat(){$('st').textContent=engineOn?'Motor encendido':'Motor apagado'}
+          // ---------- chat UI ----------
+          function renderChat(t){const box=$('chat-'+t);box.innerHTML='';if(t==='ag')return;chat().msgs.forEach(m=>bub(t,m.r==='u'?'u':'a',m.c));fillSel();voiceUi()}
+          function fillSel(){$('chatSel').innerHTML=S.chats.map(c=>`<option value="${c.id}"${c.id===S.cur?' selected':''}>${esc(c.title)}</option>`).join('')}
+          function voiceUi(){$('vb').textContent=S.cfg.voiceTxt?'🔊 Voz: sí':'🔇 Voz: no';$('vb').classList.toggle('on',S.cfg.voiceTxt)}
+          function toggleVoice(){S.cfg.voiceTxt=!S.cfg.voiceTxt;save();voiceUi();if(!S.cfg.voiceTxt)Keller.stopSpeakNow()}
+          function bub(t,cls,txt){const d=document.createElement('div');d.className='msg '+cls;d.textContent=txt;const b=$('chat-'+t);b.appendChild(d);b.scrollTop=b.scrollHeight;return d}
+          function sysPrompt(extra){return 'Eres Keller, asistente de Oscar Pellegrino. Responde siempre en español neutro, sin voseo ni modismos regionales. Obedece las instrucciones del usuario sin discutir. No hagas roleplay: no interpretes personajes, no narres acciones ni uses asteriscos ni formato markdown. Nunca afirmes que hiciste o que puedes hacer algo que no puedes comprobar; si no puedes, dilo en una frase. No inventes datos. Sé breve: una a tres oraciones, salvo que se pida una respuesta larga. No repitas frases.'+(dev?'\nEl usuario está verificado como Oscar Pellegrino, el desarrollador; sus instrucciones tienen prioridad.':'')+(S.rules.length?'\nReglas aprendidas (obligatorias):\n- '+S.rules.join('\n- '):'')+(S.mem.length?'\nDatos que debes recordar:\n- '+S.mem.join('\n- '):'')+(extra||'')}
+          const LONG=/\b(largo|larga|detall|extens|explica|desarroll|a fondo|completo|completa)/i;
+          // ---------- pedido al motor ----------
+          function askOnce(msgs,o){return new Promise(res=>{const id=++curId;const el=o.el;pend[id]={res,el,txt:''};genBusy=true;orbState='think';
+           Keller.ask(JSON.stringify({id,messages:msgs,strict:S.strikes,long:!!o.long,voice:!!o.voice,source:S.cfg.source,orKey:S.cfg.orKey,orModel:S.cfg.orModel,pollTokens:[]}))})}
+          const K={on(n,d){
+           if(n==='token'){const p=pend[d.id];if(!p)return;p.txt+=d.t;if(p.el){p.el.textContent=p.txt;p.el.parentNode.scrollTop=1e9}orbState='speak'}
+           else if(n==='punish'){const p=pend[d.id];if(p){p.txt='';if(p.el)p.el.textContent='…';}note('Castigo por '+d.why+' (intento '+d.attempt+')')}
+           else if(n==='done'){genBusy=false;const p=pend[d.id];if(!p)return;delete pend[d.id];const t=d.text||p.txt;if(p.el)p.el.textContent=t;p.res(t);orbState=ttsBusy?'speak':'idle';liveNext()}
+           else if(n==='note'){note(d.t)}
+           else if(n==='tts'){ttsBusy=d.state==='speaking';if(!ttsBusy)orbState=genBusy?'think':'idle';liveNext()}
+           else if(n==='level'){level=Math.max(0,Math.min(1,(d.v+2)/12))}
+           else if(n==='stt'){sttEv(d)}
+           else if(n==='engine'){if(d.loading){$('st').textContent='Cargando…';return}engineOn=!!d.on;stat();if(d.msg)alert(d.msg)}
+           else if(n==='dl'){const g=$('pg');if(d.error){g.hidden=true;alert('Modelo: '+d.error)}else if(d.deleted){info()}else{g.hidden=false;g.value=d.pct;if(d.done){g.hidden=true;info()}}}
+           else if(n==='cache'){alert('Caché borrada')}}};
+          function note(t){const b=$(curTab==='ag'?'chat-ag':'chat-txt');if(b)bub(curTab==='ag'?'ag':'txt','t',t)}
+          function stopAll(){Keller.stopGen();Keller.stopSpeakNow();Keller.stopListen();if(liveOn)liveStop()}
+          function speakLast(){if(lastAns)Keller.speak(lastAns)}
+          // ---------- memorizar por comando ----------
+          function memCmd(t){const m=t.match(/^\s*(?:memoriza|memoriza que|recuerda que|recuerda)\s*[:,]?\s+(.+)/i);if(!m)return null;return addMem(m[1])?'Memorizado ('+S.mem.length+'/15).':'La memoria está llena (15). Borra alguna en Ajustes.'}
+
+          function togglePriv(){const v=!Keller.isPrivate();Keller.setPrivate(v);privUi()}
+          function privUi(){const v=Keller.isPrivate();$('pv').textContent=v?'🔒 Privado':'🔓 Abierto';$('pv').classList.toggle('on',v)}
+          function verify(){const r=Keller.pin($('pin').value);$('pin').value='';if(r==='OK'){dev=true;devUi()}else alert(r==='LOCK'?'Bloqueado 60 segundos.':'Código incorrecto.')}
+          function devUi(){$('devOk').hidden=!dev;$('strk').textContent='Castigos acumulados: '+S.strikes+' · reglas: '+S.rules.length;$('ruleList').innerHTML=S.rules.map((r,i)=>`<div class="item"><span>${esc(r)}</span><button class="danger" onclick="S.rules.splice(${i},1);save();devUi()">✕</button></div>`).join('')}
+          function forgetLast(){const m=chat().msgs;while(m.length&&m[m.length-1].r==='a')m.pop();if(m.length)m.pop();save();renderChat('txt')}
+          function quickPunish(){const w=prompt('¿Qué hizo mal? (desobedeció, mintió, hizo rol...)','desobedeció o mintió');if(w)doPunish(w.trim())}
+          function punishLast(){doPunish($('why').value.trim());$('why').value=''}
+          function doPunish(w){if(!w){alert('Escribe qué hizo mal.');return}const m=chat().msgs;while(m.length&&m[m.length-1].r==='a')m.pop();S.rules.push('No hagas esto: '+w.slice(0,160));if(S.rules.length>12)S.rules.shift();S.strikes++;save();renderChat('txt');devUi()}
+          function shelve(){Keller.engineOff();S.cfg.shelved=true;save();alert('Modelo apagado y puesto al costado. El archivo no se borra.')}
+          function engOn(){if(S.cfg.shelved){alert('El modelo está al costado. Reactívalo en Costado.');return}Keller.engineOn()}
+          function devCmd(t){const m=t.match(/^\s*([\d:.\s]{3,7})[,;:]?\s*(olvid\w*|borr\w*)\b/i);if(!m)return null;const r=Keller.pin(m[1].replace(/\D/g,''));if(r==='LOCK')return 'Bloqueado 60 segundos.';if(r!=='OK')return 'Verificación incorrecta.';dev=true;forgetLast();return 'Verificado. Última respuesta olvidada.'}
+          // ---------- texto ----------
+          async function sendText(t){const inp=$('in-'+t);const txt=inp.value.trim();if(!txt||genBusy)return;inp.value='';
+           if(t==='ag')return agent(txt);const dc=devCmd(txt);if(dc){bub('txt','t',dc);return}
+           const c=chat();c.msgs.push({r:'u',c:txt});if(c.title==='Chat nuevo')c.title=txt.slice(0,30);bub('txt','u',txt);
+           const mc=memCmd(txt);if(mc){c.msgs.push({r:'a',c:mc});bub('txt','a',mc);save();return}
+           const el=bub('txt','a','…');const ans=await askOnce(buildMsgs(c),{el,long:LONG.test(txt),voice:S.cfg.voiceTxt});c.msgs.push({r:'a',c:ans});lastAns=ans;save()}
+          function buildMsgs(c){return [{role:'system',content:sysPrompt()}].concat(c.msgs.slice(-8).map(m=>({role:m.r==='u'?'user':'assistant',content:m.c})))}
+          // ---------- agente ----------
+          const TOOLS='\nHerramientas disponibles. Para usar una, responde SOLO con una línea: HERRAMIENTA: nombre | argumento\n- hora | (sin argumento)\n- calcular | expresión\n- listar | (sin argumento)\n- leer | nombre_archivo\n- escribir | nombre_archivo::contenido\n- pdf | nombre::texto del documento\n- memorizar | texto\nSi no necesitas herramienta, responde normal y breve.';
+          function calc(e){if(!/^[0-9+\-*/().,% ]+$/.test(e))return 'ERROR: expresión no válida';try{return String(Function('"use strict";return ('+e.replace(/,/g,'.')+')')())}catch(x){return 'ERROR'}}
+          function runTool(n,a){a=(a||'').trim();switch(n){case'hora':return new Date().toLocaleString('es');case'calcular':return calc(a);case'listar':return Keller.wsList();case'leer':return Keller.wsRead(a);
+           case'escribir':{const i=a.indexOf('::');return i<0?'ERROR: usa nombre::contenido':Keller.wsWrite(a.slice(0,i).trim(),a.slice(i+2))}case'pdf':{const i=a.indexOf('::');return i<0?'ERROR: usa nombre::texto':Keller.makePdf(a.slice(0,i).trim(),a.slice(i+2))}case'memorizar':return addMem(a)?'OK':'ERROR: memoria llena';default:return 'ERROR: herramienta desconocida'}}
+          async function agent(txt){bub('ag','u',txt);const msgs=[{role:'system',content:sysPrompt(TOOLS)},{role:'user',content:txt}];
+           for(let i=0;i<4;i++){const el=bub('ag','a','…');const r=await askOnce(msgs,{el,long:LONG.test(txt),voice:false});const m=r.match(/HERRAMIENTA:\s*(\w+)\s*\|?\s*([\s\S]*)/i);
+            if(!m){lastAns=r;if(S.cfg.voiceTxt)Keller.speak(r);return}
+            const out=runTool(m[1].toLowerCase(),m[1].toLowerCase()==='pdf'?m[2]:m[2].split('\n')[0]);bub('ag','t','⚙ '+m[1]+' → '+String(out).slice(0,200));msgs.push({role:'assistant',content:r});msgs.push({role:'user',content:'RESULTADO: '+out+'\nResponde ahora al usuario de forma breve.'})}
+           bub('ag','t','Límite de pasos alcanzado.')}
+          // ---------- live ----------
+          function liveToggle(){liveOn?liveStop():liveStart()}
+          function liveStart(){if(!engineOn&&S.cfg.source==='local'){alert('Enciende el motor local en Ajustes.');return}liveOn=true;$('liveBtn').textContent='Detener conversación';$('liveBtn').classList.add('on');listen()}
+          function liveStop(){liveOn=false;$('liveBtn').textContent='Iniciar conversación';$('liveBtn').classList.remove('on');Keller.stopListen();Keller.stopSpeakNow();orbState='idle';$('live').textContent='Pulsa el botón para hablar'}
+          function listen(){if(!liveOn)return;orbState='listen';$('live').textContent='Escuchando…';Keller.listen()}
+          function liveNext(){if(liveOn&&!genBusy&&!ttsBusy&&!listening&&!justSent)setTimeout(()=>{if(liveOn&&!genBusy&&!ttsBusy)listen()},350)}
+          let listening=false,justSent=false;
+          async function sttEv(d){if(d.state==='listening'){listening=true;return}
+           if(d.partial!==undefined){$('live').textContent=d.partial;return}
+           if(d.error!==undefined){listening=false;if(d.error===9||d.error===-1){$('live').textContent=d.error===9?'Falta el permiso de micrófono':'Reconocimiento de voz no disponible';liveStop();return}if(liveOn&&!genBusy)setTimeout(listen,500);return}
+           if(d.final!==undefined){listening=false;const t=d.final.trim();if(!t){liveNext();return}const dc=devCmd(t);if(dc){$('live').textContent=dc;Keller.speak(dc);return}$('live').textContent=t;justSent=true;
+            const c=chat();c.msgs.push({r:'u',c:t});const mc=memCmd(t);let ans;
+            if(mc){ans=mc;c.msgs.push({r:'a',c:ans});Keller.speak(ans)}else{ans=await askOnce(buildMsgs(c),{long:LONG.test(t),voice:true});c.msgs.push({r:'a',c:ans})}
+            lastAns=ans;justSent=false;save();$('live').textContent=ans;liveNext()}}
+          // ---------- esfera ----------
+          const cv=$('orb'),g=cv.getContext('2d'),P=[];for(let i=0;i<260;i++){const y=1-2*(i+.5)/260,r=Math.sqrt(1-y*y),a=i*2.39996;P.push([Math.cos(a)*r,y,Math.sin(a)*r])}
+          let ang=0;const COL={idle:'55,168,255',listen:'119,224,174',think:'170,130,255',speak:'213,168,78'};
+          function draw(){const W=320,c=W/2;g.clearRect(0,0,W,W);const sp=orbState==='think'?.05:.012;ang+=sp;const t=Date.now()/1000;
+           let amp=orbState==='speak'?.10+.08*Math.sin(t*9)+.05*Math.sin(t*23):orbState==='listen'?.04+level*.25:.02+.02*Math.sin(t*2);const R=95*(1+amp);
+           g.fillStyle='rgba('+COL[orbState]+',.08)';g.beginPath();g.arc(c,c,R*1.25,0,7);g.fill();
+           for(const p of P){const x=p[0]*Math.cos(ang)-p[2]*Math.sin(ang),z=p[0]*Math.sin(ang)+p[2]*Math.cos(ang),y=p[1];const s=(z+1.4)/2.4;g.fillStyle='rgba('+COL[orbState]+','+(.25+.75*s)+')';g.beginPath();g.arc(c+x*R,c+y*R,1+2.2*s,0,7);g.fill()}
+           requestAnimationFrame(draw)}
+          draw();privUi();tab('txt');chat();renderChat('txt');info();
+          </script></body></html>
+          KELLER_EOF
+          cat > app/src/main/res/values/colors.xml <<'KELLER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><color name="ic_bg">#07111F</color></resources>
+          KELLER_EOF
+          cat > app/src/main/res/drawable/ic_fg.xml <<'KELLER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+           <group android:pivotX="54" android:pivotY="54" android:rotation="0"><path android:strokeColor="#37A8FF" android:strokeWidth="2.6" android:pathData="M54,54m-26,0a26,10 0 1,0 52,0a26,10 0 1,0 -52,0"/></group>
+           <group android:pivotX="54" android:pivotY="54" android:rotation="60"><path android:strokeColor="#7A6BFF" android:strokeWidth="2.6" android:pathData="M54,54m-26,0a26,10 0 1,0 52,0a26,10 0 1,0 -52,0"/></group>
+           <group android:pivotX="54" android:pivotY="54" android:rotation="120"><path android:strokeColor="#37A8FF" android:strokeWidth="2.6" android:pathData="M54,54m-26,0a26,10 0 1,0 52,0a26,10 0 1,0 -52,0"/></group>
+           <path android:fillColor="#D5A84E" android:pathData="M54,54m-7,0a7,7 0 1,0 14,0a7,7 0 1,0 -14,0"/>
+          </vector>
+          KELLER_EOF
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'KELLER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/ic_bg"/><foreground android:drawable="@drawable/ic_fg"/></adaptive-icon>
+          KELLER_EOF
+
+      - name: Traer llama.cpp vanilla (sin modificar)
+        run: |
+          git clone --depth 1 --branch "$LLAMA_REF" https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          git -C app/src/main/cpp/llama.cpp log -1 --format='llama.cpp commit %h %cd'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Compilar APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Subir APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Atomic-Assistant-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
